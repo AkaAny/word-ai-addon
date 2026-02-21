@@ -69,10 +69,16 @@ Follow these steps if you want to modify the code or run it locally.
    npm install
    ```
 
-3. **Trust the development certificate**
+3. **Trust the development certificate** (required for Word to load the add-in and for Antigravity proxy)
    ```bash
    npx office-addin-dev-certs install
    ```
+   - **macOS:** If Word still shows "Load failed" when using Antigravity, run:  
+     `sudo npx office-addin-dev-certs install --machine`  
+     (enter your Mac password when prompted). Then **restart Word**.
+   - **Windows:** If Word still shows "Load failed", run as **Administrator**:  
+     `npx office-addin-dev-certs install --machine`  
+     Then restart Word.
 
 ## Running the Add-in
 
@@ -220,9 +226,19 @@ npm run lint:fix
 
 ### Debugging
 
-- Use browser DevTools (F12) in the task pane
-- Check the console for error messages
-- Enable verbose logging in `taskpane.js` if needed
+- **Windows:** 在任务窗格内按 **F12** 打开开发者工具；或点击任务窗格右上角 **⋯** 菜单，选择 **Attach Debugger**（Edge 开发者工具）。
+- **macOS:**
+  - **重要：** 仅当 Word 是从 **Office.com / Microsoft 365** 安装时才支持在任务窗格里调出开发者工具；**从 Mac App Store 安装的 Word 不支持**，不会出现“检查元素”选项。
+  - 若 Word 来自 Office.com，按下面步骤操作：
+    1. 终端执行：
+       ```bash
+       defaults write com.microsoft.Word OfficeWebAddinDeveloperExtras -bool true
+       ```
+    2. **完全退出 Word**（Cmd+Q）后重新打开，再重新加载插件。
+    3. 在插件任务窗格内 **右键**（或 **长按**），在上下文菜单中找 **“Inspect Element”**（检查元素），点选后会打开 Safari Web Inspector。
+  - **若没有“检查元素”选项：** 先确认 Word 是否从 App Store 安装（如是，需改用 Office.com 版）；或尝试更新 Word 到最新版、[清空 Office 缓存](https://learn.microsoft.com/en-us/office/dev/add-ins/testing/clear-cache#clear-the-office-cache-on-mac) 后重试。部分 Office 版本在较新 macOS 上存在已知问题，菜单可能只显示 Reload / View Source / Security Info。
+  - **替代调试方式：** 在浏览器中打开 `https://localhost:3000/taskpane.html`（先接受自签名证书），用浏览器自带的开发者工具调试界面与脚本逻辑（不连接 Word 文档，仅前端行为）。
+- 在 Console 面板查看报错与日志；如需更详细日志，可在 `taskpane.js` 中开启 verbose 输出。
 
 ### DOCX XML Harness (Testing)
 
@@ -270,6 +286,23 @@ const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${gemini
 - Check that port 3000 is not in use
 - Verify the certificate is trusted
 - Try clearing Office cache: `npx office-addin-dev-settings clear`
+
+### Antigravity: "Load failed" when proxy returns OK in browser
+- If in a browser you can open `https://localhost:3000/api/antigravity-proxy` and see `{"ok":true,...}` (after accepting the cert), but Word still shows "Load failed", Word's host does not trust the dev certificate.
+- **Fix (macOS):**
+  1. Run `npx office-addin-dev-certs install`. If Word still fails, run `sudo npx office-addin-dev-certs install --machine`, then **fully quit Word** (Cmd+Q) and reopen.
+  2. **Clear Office cache:** `npx office-addin-dev-settings clear` (if available), then quit Word and reopen.
+  3. **Try 127.0.0.1:** In `manifest.xml` temporarily change every `https://localhost:3000` to `https://127.0.0.1:3000`. In `webpack.config.js` set `devServer.client.webSocketURL.hostname: '127.0.0.1'` if needed. Restart dev server, re-sideload the add-in, and test again.
+  4. **Use mkcert (often works when office-addin-dev-certs does not):**
+     ```bash
+     brew install mkcert
+     mkcert -install
+     cd /path/to/this/project
+     mkcert localhost 127.0.0.1 ::1
+     ```
+     This creates `localhost+2.pem` and `localhost+2-key.pem` in the project root. Start the dev server with mkcert: `USE_MKCERT=1 npm run dev-server` (or `USE_MKCERT=1 npm start`). Then restart Word and try Antigravity again.
+- **Fix (Windows):** Run as Administrator: `npx office-addin-dev-certs install --machine`, then **restart Word**.
+- **Fallback:** Use **API Key** mode in Settings; it does not depend on localhost.
 
 ### API errors
 - Verify your API key is correct

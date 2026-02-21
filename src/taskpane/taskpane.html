@@ -83,8 +83,26 @@
   <div id="settings-view" class="view-container" style="display: none;">
 
     <h3>Settings</h3>
+    <p class="settings-hint" style="margin-bottom: 8px;">Authentication (choose one):</p>
+    <div style="margin-bottom: 12px;">
+      <label class="auth-mode-option">
+        <input type="radio" name="auth-mode" id="auth-mode-apikey" value="apiKey" checked>
+        <span>API Key</span>
+      </label>
+      <label class="auth-mode-option" style="display: block; margin-top: 6px;">
+        <input type="radio" name="auth-mode" id="auth-mode-antigravity" value="antigravity">
+        <span>Antigravity (Refresh Token)</span>
+      </label>
+    </div>
+    <p class="settings-hint" style="margin-top: 0; margin-bottom: 8px;">Antigravity：粘贴从 <code>opencode auth login</code> 或 <code>~/.config/opencode/antigravity-accounts.json</code> 获取的 Refresh Token。</p>
+    <label for="refresh-token-input">Refresh Token (Antigravity 模式必填):</label>
+    <input type="password" id="refresh-token-input" class="ms-TextField-field" placeholder="1//0...">
+    <br />
+    <label for="project-id-input">Project ID / Managed Project ID (Antigravity 模式建议填写，解决 403 scope 不足):</label>
+    <input type="text" id="project-id-input" class="ms-TextField-field" placeholder="e.g. crucial-goal-r0svz">
+    <br />
     <label for="api-key-input">Google Gemini <a href="https://aistudio.google.com/app/api-keys" target="_blank">API
-        Key</a>:</label>
+        Key</a> (API Key 模式必填；Antigravity 模式下可选备用):</label>
     <input type="password" id="api-key-input" class="ms-TextField-field">
     <br />
     <label for="system-message-input">System Message:</label>

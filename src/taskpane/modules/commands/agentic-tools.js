@@ -39,6 +39,8 @@ let restoreChangeTracking;
 let SEARCH_LIMITS;
 let SAFETY_SETTINGS_BLOCK_NONE;
 let API_LIMITS;
+let getAuthForGemini;
+let buildGeminiRequestOptions;
 
 function initAgenticTools(deps) {
   ({
@@ -51,7 +53,9 @@ function initAgenticTools(deps) {
     restoreChangeTracking,
     SEARCH_LIMITS,
     SAFETY_SETTINGS_BLOCK_NONE,
-    API_LIMITS
+    API_LIMITS,
+    getAuthForGemini,
+    buildGeminiRequestOptions
   } = deps);
 }
 
@@ -59,10 +63,9 @@ function initAgenticTools(deps) {
  * Agentic Tool: Applies redlines based on an instruction using Structural Anchoring.
  */
 async function executeRedline(instruction, fullDocumentText) {
-  // Check for API key
-  const geminiApiKey = loadApiKey();
-  if (!geminiApiKey) {
-    return "Error: Please set your Gemini API key in the Settings.";
+  const auth = await getAuthForGemini();
+  if (!auth) {
+    return "Error: Please set your Gemini API key or enable OpenCode Antigravity (local) in Settings.";
   }
 
   try {
@@ -1079,9 +1082,10 @@ Return ONLY the JSON array, nothing else:`;
 }
 // Helper for the Diff generation (specialized prompt)
 async function callGeminiForDiffs(prompt) {
-  const geminiApiKey = loadApiKey();
+  const auth = await getAuthForGemini();
+  if (!auth) throw new Error("No Gemini auth. Set API key or enable Antigravity in Settings.");
   const geminiModel = loadModel();
-  const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${geminiApiKey}`;
+  const { url: apiUrl, headers: apiHeaders, wrapBody: diffWrapBody } = buildGeminiRequestOptions(geminiModel, auth);
 
   const jsonSchema = {
     type: "ARRAY",
@@ -1124,11 +1128,12 @@ async function callGeminiForDiffs(prompt) {
     },
   };
 
+  const requestBody = diffWrapBody ? diffWrapBody(payload) : payload;
   try {
     const response = await fetch(apiUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      headers: apiHeaders,
+      body: JSON.stringify(requestBody),
     });
 
     if (!response.ok) {
@@ -1162,9 +1167,9 @@ async function callGeminiForDiffs(prompt) {
  * Agentic Tool: Inserts comments based on an instruction using Structural Anchoring.
  */
 async function executeComment(instruction, fullDocumentText) {
-  const geminiApiKey = loadApiKey();
-  if (!geminiApiKey) {
-    return "Error: Please set your Gemini API key in the Settings.";
+  const auth = await getAuthForGemini();
+  if (!auth) {
+    return "Error: Please set your Gemini API key or enable OpenCode Antigravity in the Settings.";
   }
 
   try {
@@ -1248,9 +1253,9 @@ JSON ARRAY OF COMMENTS:`;
  * @param {string} highlightColor - The default highlight color (default: "Yellow")
  */
 async function executeHighlight(instruction, fullDocumentText, highlightColor = "Yellow") {
-  const geminiApiKey = loadApiKey();
-  if (!geminiApiKey) {
-    return "Error: Please set your Gemini API key in the Settings.";
+  const auth = await getAuthForGemini();
+  if (!auth) {
+    return "Error: Please set your Gemini API key or enable OpenCode Antigravity in the Settings.";
   }
 
   // Normalize color to proper case for Word API
@@ -1364,9 +1369,9 @@ JSON ARRAY OF HIGHLIGHTS:`;
  * Agentic Tool: Navigates to and selects a specific section of the document.
  */
 async function executeNavigate(instruction, fullDocumentText) {
-  const geminiApiKey = loadApiKey();
-  if (!geminiApiKey) {
-    return "Error: Please set your Gemini API key in the Settings.";
+  const auth = await getAuthForGemini();
+  if (!auth) {
+    return "Error: Please set your Gemini API key or enable OpenCode Antigravity in the Settings.";
   }
 
   try {
@@ -1437,15 +1442,15 @@ JSON RESPONSE:`;
 // ==================== TOOL EXECUTION HELPERS ====================
 
 /**
- * Validates that prerequisites for tool execution are met (API key exists).
- * @returns {Object} Object with either { apiKey } or { error }
+ * Validates that prerequisites for tool execution are met (API key or Antigravity auth).
+ * @returns {Promise<Object>} Object with either { auth } or { error }
  */
-function validateToolPrerequisites() {
-  const apiKey = loadApiKey();
-  if (!apiKey) {
-    return { error: "Error: Please set your Gemini API key in the Settings." };
+async function validateToolPrerequisites() {
+  const auth = await getAuthForGemini();
+  if (!auth) {
+    return { error: "Error: Please set your Gemini API key or enable OpenCode Antigravity in the Settings." };
   }
-  return { apiKey };
+  return { auth };
 }
 
 /**
@@ -1530,9 +1535,10 @@ async function searchWithFallback(targetParagraph, searchText, context, onSucces
 
 // Generic helper for JSON responses
 async function callGeminiForJSON(prompt, schema) {
-  const geminiApiKey = loadApiKey();
+  const auth = await getAuthForGemini();
+  if (!auth) return null;
   const geminiModel = loadModel();
-  const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${geminiApiKey}`;
+  const { url: apiUrl, headers: apiHeaders, wrapBody: jsonWrapBody } = buildGeminiRequestOptions(geminiModel, auth);
 
   const systemInstruction = {
     parts: [{ text: loadSystemMessage() }]
@@ -1550,11 +1556,12 @@ async function callGeminiForJSON(prompt, schema) {
     },
   };
 
+  const requestBody = jsonWrapBody ? jsonWrapBody(payload) : payload;
   try {
     const response = await fetch(apiUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      headers: apiHeaders,
+      body: JSON.stringify(requestBody),
     });
 
     if (!response.ok) {
@@ -1577,9 +1584,10 @@ async function callGeminiForJSON(prompt, schema) {
 
 
 async function executeResearch(query) {
-  const geminiApiKey = loadApiKey();
+  const auth = await getAuthForGemini();
+  if (!auth) return "Error: Please set your Gemini API key or enable OpenCode Antigravity in Settings.";
   const geminiModel = loadModel();
-  const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${geminiApiKey}`;
+  const { url: apiUrl, headers: apiHeaders, wrapBody: researchWrapBody } = buildGeminiRequestOptions(geminiModel, auth);
 
   const tools = [{ google_search: {} }];
 
@@ -1594,11 +1602,12 @@ async function executeResearch(query) {
     ]
   };
 
+  const requestBody = researchWrapBody ? researchWrapBody(payload) : payload;
   try {
     const response = await fetch(apiUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      headers: apiHeaders,
+      body: JSON.stringify(requestBody),
     });
 
     if (!response.ok) {

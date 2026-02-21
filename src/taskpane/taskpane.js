@@ -315,11 +315,12 @@ Office.onReady((info) => {
       renderGlanceSettings();
     };
 
-    // Check for API key on load
-    if (!loadApiKey()) {
+    // Check for auth on load (API key or Antigravity)
+    const hasApiKey = loadApiKey();
+    const authMode = loadAuthMode();
+    if (authMode === AUTH_MODE_API_KEY && !hasApiKey) {
       showWelcomeScreen();
     } else {
-      // Run Glance checks if key exists
       renderGlanceMain();
       runGlanceChecks();
     }
@@ -459,10 +460,27 @@ function showSettingsView() {
 
   switchView("main-view", "settings-view");
 
+  // Load current auth mode
+  const authMode = loadAuthMode();
+  document.getElementById("auth-mode-apikey").checked = authMode === AUTH_MODE_API_KEY;
+  document.getElementById("auth-mode-antigravity").checked = authMode === AUTH_MODE_ANTIGRAVITY;
+  // Load refresh token (Antigravity)
+  const currentRefresh = loadRefreshToken();
+  const refreshInput = document.getElementById("refresh-token-input");
+  if (refreshInput) {
+    refreshInput.value = currentRefresh || "";
+  }
+  // Load project ID (Antigravity)
+  const projectIdEl = document.getElementById("project-id-input");
+  if (projectIdEl) {
+    projectIdEl.value = loadProjectId() || "";
+  }
   // Load current key into input
   const currentKey = loadApiKey();
   if (currentKey) {
     document.getElementById("api-key-input").value = currentKey;
+  } else {
+    document.getElementById("api-key-input").value = "";
   }
   // Load current models
   const currentFastModel = loadModel('fast');
@@ -539,28 +557,43 @@ function refreshChat() {
 }
 
 function saveApiKey() {
-  const apiKey = document.getElementById("api-key-input").value;
+  const apiKey = (document.getElementById("api-key-input").value || "").trim();
+  const refreshToken = (document.getElementById("refresh-token-input")?.value || "").trim();
+  const projectId = (document.getElementById("project-id-input")?.value || "").trim();
+  const authModeEl = document.querySelector('input[name="auth-mode"]:checked');
+  const authMode = authModeEl && authModeEl.value === "antigravity" ? AUTH_MODE_ANTIGRAVITY : AUTH_MODE_API_KEY;
   const fastModel = document.getElementById("model-select-fast").value;
   const slowModel = document.getElementById("model-select-slow").value;
   const systemMessage = document.getElementById("system-message-input").value;
   const redlineEnabled = document.getElementById("redline-toggle").checked;
   const redlineAuthor = document.getElementById("redline-author-input").value;
 
-  if (apiKey && apiKey.trim() !== "") {
-    localStorage.setItem("geminiApiKey", apiKey);
-    localStorage.setItem("geminiModelFast", fastModel);
-    localStorage.setItem("geminiModelSlow", slowModel);
-    localStorage.setItem("geminiSystemMessage", systemMessage);
-    saveRedlineSetting(redlineEnabled);
-    saveRedlineAuthor(redlineAuthor);
-    // Glance settings are saved automatically on change
-    showMainView();
-    addMessageToChat("System", "Settings saved successfully.");
-    // Re-run checks with new settings
-    runGlanceChecks();
-  } else {
-    addMessageToChat("System", "API Key cannot be empty.");
+  const needKey = authMode === AUTH_MODE_API_KEY;
+  if (needKey && !apiKey) {
+    addMessageToChat("System", "API Key cannot be empty when using API Key authentication.");
+    return;
   }
+  if (authMode === AUTH_MODE_ANTIGRAVITY && !refreshToken && !apiKey) {
+    addMessageToChat("System", "Please fill in Refresh Token or API Key (as fallback) for Antigravity mode.");
+    return;
+  }
+
+  if (apiKey) {
+    localStorage.setItem("geminiApiKey", apiKey);
+  } else {
+    localStorage.removeItem("geminiApiKey");
+  }
+  saveRefreshToken(refreshToken);
+  saveProjectId(projectId);
+  saveAuthMode(authMode);
+  localStorage.setItem("geminiModelFast", fastModel);
+  localStorage.setItem("geminiModelSlow", slowModel);
+  localStorage.setItem("geminiSystemMessage", systemMessage);
+  saveRedlineSetting(redlineEnabled);
+  saveRedlineAuthor(redlineAuthor);
+  showMainView();
+  addMessageToChat("System", "Settings saved successfully.");
+  runGlanceChecks();
 }
 
 function loadApiKey() {
@@ -569,6 +602,168 @@ function loadApiKey() {
   if (storedKey && storedKey.trim() !== "") {
     return storedKey;
   }
+}
+
+const AUTH_MODE_API_KEY = "apiKey";
+const AUTH_MODE_ANTIGRAVITY = "antigravity";
+
+// Same OAuth client as opencode-antigravity-auth (public in their repo)
+const ANTIGRAVITY_CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+const ANTIGRAVITY_CLIENT_SECRET = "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";
+const TOKEN_URL = "https://oauth2.googleapis.com/token";
+
+// In-memory cache: { accessToken, expiresAt } for current refresh token
+let antigravityTokenCache = null;
+
+function loadAuthMode() {
+  const mode = localStorage.getItem("geminiAuthMode");
+  return mode === AUTH_MODE_ANTIGRAVITY ? AUTH_MODE_ANTIGRAVITY : AUTH_MODE_API_KEY;
+}
+
+function saveAuthMode(mode) {
+  localStorage.setItem("geminiAuthMode", mode === AUTH_MODE_ANTIGRAVITY ? AUTH_MODE_ANTIGRAVITY : AUTH_MODE_API_KEY);
+}
+
+function loadRefreshToken() {
+  const t = localStorage.getItem("geminiRefreshToken");
+  if (t && t.trim() !== "") return t.trim();
+  return null;
+}
+
+function saveRefreshToken(token) {
+  if (token && token.trim() !== "") {
+    localStorage.setItem("geminiRefreshToken", token.trim());
+    antigravityTokenCache = null; // force refresh on next use
+  } else {
+    localStorage.removeItem("geminiRefreshToken");
+    antigravityTokenCache = null;
+  }
+}
+
+function loadProjectId() {
+  const p = localStorage.getItem("geminiProjectId");
+  if (p && p.trim() !== "") return p.trim();
+  return null;
+}
+
+function saveProjectId(projectId) {
+  if (projectId && projectId.trim() !== "") {
+    localStorage.setItem("geminiProjectId", projectId.trim());
+  } else {
+    localStorage.removeItem("geminiProjectId");
+  }
+}
+
+/**
+ * Exchange refresh token for access token (Google OAuth2).
+ * Caches access token until ~1 min before expiry.
+ * @param {string} refreshToken
+ * @returns {Promise<{ access_token: string }|{ error: string }>}
+ */
+async function exchangeRefreshToken(refreshToken) {
+  const body = new URLSearchParams({
+    client_id: ANTIGRAVITY_CLIENT_ID,
+    client_secret: ANTIGRAVITY_CLIENT_SECRET,
+    refresh_token: refreshToken,
+    grant_type: "refresh_token",
+  });
+  const res = await fetch(TOKEN_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+    body: body.toString(),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { error: data.error_description || data.error || res.statusText || "Token exchange failed" };
+  }
+  if (!data.access_token) return { error: "No access_token in response" };
+  return { access_token: data.access_token, expires_in: data.expires_in || 3600 };
+}
+
+/**
+ * Resolves auth for Gemini: either API key (from settings) or Bearer from user-provided refresh token.
+ * When mode is "antigravity", uses stored refresh token to get access token (cached).
+ * @returns {Promise<{ type: 'apiKey', key: string }|{ type: 'bearer', accessToken: string }|null>}
+ */
+async function getAuthForGemini() {
+  const mode = loadAuthMode();
+  const storedKey = loadApiKey();
+
+  if (mode === AUTH_MODE_ANTIGRAVITY) {
+    const refreshToken = loadRefreshToken();
+    if (!refreshToken) {
+      if (storedKey && storedKey.trim() !== "") return { type: "apiKey", key: storedKey };
+      return null;
+    }
+    const now = Date.now();
+    const marginMs = 60 * 1000; // refresh 1 min before expiry
+    if (antigravityTokenCache && antigravityTokenCache.expiresAt > now + marginMs) {
+      return { type: "bearer", accessToken: antigravityTokenCache.accessToken };
+    }
+    try {
+      const result = await exchangeRefreshToken(refreshToken);
+      if (result.error) {
+        if (storedKey && storedKey.trim() !== "") return { type: "apiKey", key: storedKey };
+        return null;
+      }
+      const expiresAt = now + (result.expires_in || 3600) * 1000;
+      antigravityTokenCache = { accessToken: result.access_token, expiresAt };
+      return { type: "bearer", accessToken: result.access_token };
+    } catch (e) {
+      if (storedKey && storedKey.trim() !== "") return { type: "apiKey", key: storedKey };
+      return null;
+    }
+  }
+
+  if (storedKey && storedKey.trim() !== "") {
+    return { type: "apiKey", key: storedKey };
+  }
+  return null;
+}
+
+// Antigravity/Cloud Code API endpoint (same as opencode-antigravity-auth). Token is scoped for this, NOT generativelanguage.googleapis.com.
+const ANTIGRAVITY_ENDPOINT = "https://cloudcode-pa.googleapis.com";
+
+/** When true, browser requests to cloudcode-pa go via same-origin proxy to avoid CORS "Load failed". */
+function useAntigravityProxy() {
+  try {
+    const o = typeof window !== "undefined" && window.location && window.location.origin;
+    if (!o) return false;
+    return /^https?:\/\/localhost(:\d+)?$/i.test(o) || /^https?:\/\/127\.0\.0\.1(:\d+)?$/i.test(o);
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * Build Gemini generateContent URL, headers, and optional body wrapper from model and auth.
+ * For Bearer (Antigravity): uses Antigravity endpoint (token has no scope for generativelanguage.googleapis.com);
+ *   on localhost we use same-origin proxy to avoid CORS "Load failed".
+ * @param {string} model - e.g. "gemini-2.5-flash"
+ * @param {{ type: 'apiKey', key: string }|{ type: 'bearer', accessToken: string }} auth
+ * @returns {{ url: string, headers: Record<string, string>, wrapBody?: (payload: object) => object }}
+ */
+function buildGeminiRequestOptions(model, auth) {
+  const headers = { "Content-Type": "application/json" };
+  if (auth.type === "apiKey") {
+    const baseUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    return { url: `${baseUrl}?key=${encodeURIComponent(auth.key)}`, headers };
+  }
+  // Bearer: Antigravity. Use proxy on localhost to avoid CORS (browser blocks direct cloudcode-pa).
+  const url = useAntigravityProxy()
+    ? `${typeof window !== "undefined" ? window.location.origin : ""}/api/antigravity-proxy`
+    : `${ANTIGRAVITY_ENDPOINT}/v1internal:generateContent`;
+  headers["Authorization"] = `Bearer ${auth.accessToken}`;
+  headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/1.18.3 Chrome/138.0.7204.235 Electron/37.3.1 Safari/537.36";
+  headers["X-Goog-Api-Client"] = "google-cloud-sdk vscode_cloudshelleditor/0.1";
+  headers["Client-Metadata"] = "{\"ideType\":\"ANTIGRAVITY\",\"platform\":\"MACOS\",\"pluginType\":\"GEMINI\"}";
+  const projectId = loadProjectId();
+  const wrapBody = (payload) => {
+    const body = { model, request: payload };
+    if (projectId) body.project = projectId;
+    return body;
+  };
+  return { url, headers, wrapBody };
 }
 
 function loadModel(type = 'fast') {
@@ -661,7 +856,9 @@ initAgenticTools({
   restoreChangeTracking,
   SEARCH_LIMITS,
   SAFETY_SETTINGS_BLOCK_NONE,
-  API_LIMITS
+  API_LIMITS,
+  getAuthForGemini,
+  buildGeminiRequestOptions
 });
 
 /**
@@ -894,8 +1091,8 @@ function handleDragEnd(e) {
 }
 
 async function runGlanceChecks() {
-  const geminiApiKey = loadApiKey();
-  if (!geminiApiKey) return;
+  const auth = await getAuthForGemini();
+  if (!auth) return;
 
   const settings = loadGlanceSettings();
   if (settings.length === 0) return;
@@ -918,7 +1115,7 @@ async function runGlanceChecks() {
     });
 
     const model = loadModel('fast'); // Use fast model for glance checks
-    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiApiKey}`;
+    const { url: apiUrl, headers: apiHeaders, wrapBody: glanceWrapBody } = buildGeminiRequestOptions(model, auth);
 
     // Prepare prompt for dynamic checks
     let questionsPrompt = "";
@@ -947,16 +1144,20 @@ async function runGlanceChecks() {
       tools: [{ google_search: {} }],
       safetySettings: SAFETY_SETTINGS_BLOCK_NONE
     };
+    const requestBody = glanceWrapBody ? glanceWrapBody(payload) : payload;
 
     const response = await fetch(apiUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      headers: apiHeaders,
+      body: JSON.stringify(requestBody),
     });
 
     const result = await response.json();
-    const candidate = result.candidates[0];
-    let text = candidate.content.parts[0].text;
+    const candidate = result.candidates?.[0];
+    let text = candidate?.content?.parts?.[0]?.text;
+    if (!text) {
+      throw new Error(result?.error?.message || "No response from API");
+    }
 
     // Robust JSON Extraction: Find the first '{' and the last '}'
     const jsonMatch = text.match(/\{[\s\S]*\}/);
@@ -1288,15 +1489,15 @@ async function sendChatMessage(modelType = 'fast', messageOverride = null) {
     }
 
     // --- Call Gemini API ---
-    const geminiApiKey = loadApiKey();
-    if (!geminiApiKey) {
+    const auth = await getAuthForGemini();
+    if (!auth) {
       removeMessage(loadingMsg);
-      addMessageToChat("Error", "Please set your Gemini API key in the Settings (click the \u2699 icon in the top right).");
+      addMessageToChat("Error", "Please set your Gemini API key or enable OpenCode Antigravity (local) in Settings (click the \u2699 icon).");
       return;
     }
 
     const geminiModel = loadModel(modelType);
-    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${geminiApiKey}`;
+    const { url: apiUrl, headers: apiHeaders, wrapBody: apiWrapBody } = buildGeminiRequestOptions(geminiModel, auth);
 
     let contextString = "";
     if (docSelection && docSelection.trim() !== "") {
@@ -1659,9 +1860,10 @@ CRITICAL: Do NOT use internal paragraph markers (like [P#] or P#) or internal ID
 
       console.log("Sending Chat History to API:", JSON.stringify(chatHistory, null, 2));
 
+      const requestBody = apiWrapBody ? apiWrapBody(payload) : payload;
       let result;
       try {
-        result = await callGeminiWithRetry(apiUrl, payload);
+        result = await callGeminiWithRetry(apiUrl, requestBody, apiHeaders);
       } catch (apiError) {
         console.error(`API Error on iteration ${loopCount}:`, apiError);
 
@@ -2391,6 +2593,19 @@ CRITICAL: Do NOT use internal paragraph markers (like [P#] or P#) or internal ID
         errorMessage = "Gemini 3 is in preview and they have likely been throttled. Please go into settings and revert to Gemini 2.5.";
       }
 
+      // Output detailed response/error log (console + chat) whenever we show this error
+      const errorDetail = buildApiErrorDetail(error, {
+        requestUrl: error._requestUrl || (typeof apiUrl !== "undefined" ? apiUrl : undefined),
+        authType: typeof auth !== "undefined" && auth ? auth.type : undefined,
+      });
+      console.error("[Gemini API Error – full detail]", errorDetail);
+      try {
+        const detailJson = JSON.stringify(errorDetail, null, 2);
+        addMessageToChat("System", `Detailed error log:\n\`\`\`\n${detailJson.length > 3000 ? detailJson.slice(0, 3000) + "\n... (truncated)" : detailJson}\n\`\`\``);
+      } catch (e) {
+        addMessageToChat("System", "Detailed error log: see browser console (F12 → Console) for [Gemini API Error – full detail].");
+      }
+
       const errorMsgEl = addMessageToChat("Error", errorMessage);
 
       // Add retry button if it's the specific missing content error
@@ -2411,7 +2626,9 @@ CRITICAL: Do NOT use internal paragraph markers (like [P#] or P#) or internal ID
 }
 
 // Helper with retry logic and timeout support
-async function callGeminiWithRetry(url, payload, retries = 3, backoff = 1000) {
+// extraHeaders: optional object merged with Content-Type (e.g. Authorization: Bearer ...)
+async function callGeminiWithRetry(url, payload, extraHeaders = {}, retries = 3, backoff = 1000) {
+  const headers = { "Content-Type": "application/json", ...extraHeaders };
   for (let i = 0; i < retries; i++) {
     // Create abort controller for this specific fetch attempt
     const fetchController = new AbortController();
@@ -2435,7 +2652,7 @@ async function callGeminiWithRetry(url, payload, retries = 3, backoff = 1000) {
 
       const response = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(payload),
         signal: fetchController.signal
       });
@@ -2448,26 +2665,31 @@ async function callGeminiWithRetry(url, payload, retries = 3, backoff = 1000) {
 
       if (!response.ok) {
         const text = await response.text();
+        const err = new Error(`API failed: ${text}`);
+        err.responseStatus = response.status;
+        err.responseStatusText = response.statusText;
+        err.responseText = text;
 
         // Check for the specific function call/response error (400 error)
         const isFunctionCallError = response.status === 400 &&
           text.includes("function response turn comes immediately after a function call turn");
 
         if (isFunctionCallError) {
-          // Don't retry this error here - let the caller handle it
-          throw new Error(`API failed: ${text}`);
+          throw err;
         }
 
         // Only retry on 5xx errors
         if (response.status >= 500 && response.status < 600) {
           console.warn(`Attempt ${i + 1} failed with ${response.status}: ${text}`);
-          if (i === retries - 1) throw new Error(`API failed after ${retries} attempts: ${text}`);
-          // Wait before retrying
-          await new Promise(r => setTimeout(r, backoff * Math.pow(2, i))); // Exponential backoff
+          if (i === retries - 1) {
+            err.message = `API failed after ${retries} attempts: ${text}`;
+            throw err;
+          }
+          await new Promise(r => setTimeout(r, backoff * Math.pow(2, i)));
           continue;
         }
 
-        throw new Error(`API failed: ${text}`);
+        throw err;
       }
 
       return await response.json();
@@ -2493,10 +2715,46 @@ async function callGeminiWithRetry(url, payload, retries = 3, backoff = 1000) {
         throw error;
       }
 
-      if (i === retries - 1) throw error;
+      if (i === retries - 1) {
+        error._fetchAttempt = i + 1;
+        error._requestUrl = url;
+        throw error;
+      }
       console.warn(`Attempt ${i + 1} failed: ${error.message}`);
       await new Promise(r => setTimeout(r, backoff * Math.pow(2, i)));
     }
   }
+}
+
+/**
+ * Build a serializable detail object for API errors (no circular refs, safe to JSON.stringify).
+ * Used when showing "Sorry, I couldn't get a response" to log and optionally display details.
+ */
+function buildApiErrorDetail(error, context = {}) {
+  const requestUrl = context.requestUrl != null ? (context.requestUrl.includes("?key=") ? context.requestUrl.replace(/\?key=[^&]+/, "?key=***") : context.requestUrl) : undefined;
+  const isLoadFailed = error?.message === "Load failed" || error?.name === "TypeError";
+  const isAntigravityDirect = requestUrl && requestUrl.includes("cloudcode-pa.googleapis.com");
+  const detail = {
+    when: new Date().toISOString(),
+    errorName: error?.name,
+    errorMessage: error?.message,
+    errorStack: error?.stack ? String(error.stack).split("\n").slice(0, 10) : undefined,
+    responseStatus: error?.responseStatus,
+    responseStatusText: error?.responseStatusText,
+    responseText: error?.responseText != null ? String(error.responseText).slice(0, 2000) : undefined,
+    requestUrl,
+    authType: context.authType,
+    ...(isLoadFailed && isAntigravityDirect
+      ? {
+          hint: "Antigravity (cloudcode-pa) from the browser is blocked by CORS. Use the add-in from the dev server (npm run dev-server) so requests go through the local proxy, or use API Key mode.",
+        }
+      : {}),
+    ...(isLoadFailed && requestUrl && requestUrl.includes("/api/antigravity-proxy")
+      ? {
+          hint: "Word/Office does not trust the dev HTTPS cert. macOS: run in Terminal: npx office-addin-dev-certs install (if still fails: sudo npx office-addin-dev-certs install --machine). Windows: run as Administrator: npx office-addin-dev-certs install --machine. Then restart Word. Or use API Key mode.",
+        }
+      : {}),
+  };
+  return detail;
 }
 
